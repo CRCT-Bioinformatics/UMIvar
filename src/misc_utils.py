@@ -1,6 +1,7 @@
 # misc_utils.py | Contains miscellaneous functions for the main program
 
 import os
+from collections import defaultdict
 from subprocess import run
 
 from src.constants import *
@@ -39,14 +40,23 @@ def handle_groups(in_bam_name, in_bam_path, edit_threshold, seed):
         seed (int): Seed for the random number generator.
 
     Returns:
-        dict: Dictionary with the UMI-tools groups.
+        dict: Dictionary of dictionaries with the UMI-tools groups, keyed by
+        chromosome ({chr: {umi: group}}). Scoping by chromosome prevents the
+        same raw UMI recurring at unrelated loci (e.g. on different amplicons/
+        chromosomes of a targeted panel) from being conflated into the same
+        group.
     """
     groups_file = f"tmp/{in_bam_name}_groups.tsv"
 
     run(f"umi_tools group -I {in_bam_path} --group-out {groups_file} --edit-distance-threshold {edit_threshold} --random-seed {seed}", shell=True)
 
+    umi_groups = defaultdict(dict)
+
     with open(groups_file, "r") as gf:
         gf.readline()  # Skip header
-        umi_groups = {line.split("\t")[4]: line.split("\t")[6] for line in gf}
-        
+        for line in gf:
+            fields = line.split("\t")
+            contig, umi, group = fields[1], fields[4], fields[6]
+            umi_groups[contig][umi] = group
+
     return umi_groups

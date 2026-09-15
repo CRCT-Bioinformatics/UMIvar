@@ -103,7 +103,8 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
         umis_fwd (list): List of UMIs covering the variant in the forward strand
         umis_rev (list): List of UMIs covering the variant in the reverse strand
         umi_blacklist (list): List of UMIs to ignore
-        umi_groups (dict): Dictionary containing the groups of UMIs. If None, the UMIs will not be grouped.
+        umi_groups (dict): Dictionary of dictionaries containing the groups of UMIs, keyed
+        by chromosome ({chr: {umi: group}}). If None, the UMIs will not be grouped.
 
     Returns:
         tuple: Tuple with the following elements:
@@ -111,11 +112,16 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
             umi_combination (list): List of UMIs to use
     """
     if umi_groups:
+        # UMI groups are scoped per chromosome (umi_groups[variant.chr]) so that
+        # the same raw UMI recurring at unrelated loci on different chromosomes
+        # is never conflated into the same group.
+        chr_groups = umi_groups.get(variant.chr, {})
+
         # Convert each UMI in umis, umis_fwd, umis_rev and umi_blacklist to its group
-        umis = umis_to_groups(umis, umi_groups)
-        umis_fwd = umis_to_groups(umis_fwd, umi_groups)
-        umis_rev = umis_to_groups(umis_rev, umi_groups)
-        umi_blacklist = umis_to_groups(umi_blacklist, umi_groups)
+        umis = umis_to_groups(umis, chr_groups)
+        umis_fwd = umis_to_groups(umis_fwd, chr_groups)
+        umis_rev = umis_to_groups(umis_rev, chr_groups)
+        umi_blacklist = umis_to_groups(umi_blacklist, chr_groups)
 
     if variant.af == 0:
         achieved_af = 0
@@ -124,7 +130,7 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
     elif variant.af == 1:
         # Use all possible UMIs
         umi_combination = [umi for umi in umis if umi not in umi_blacklist]  # List of all available UMIs
-        achieved_af = 1 if not umi_blacklist else 1 - (len(umi_blacklist) / len(umi_combination))
+        achieved_af = (len(umi_combination) / len(umis)) if umis else 0
     
     else:
         ind_freq = 1/len(umis)
@@ -147,6 +153,7 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
         # If the for loop finishes, use all the UMIs
         else:
             n_umis = len(available_umis)
+            achieved_af = n_umis * ind_freq
 
         if n_umis == 0:
             achieved_af = ind_freq
@@ -157,7 +164,7 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
         umi_combination = choose_umis(umis_fwd, umis_rev, n_umis, umi_blacklist)
 
     if umi_groups:  # Convert the UMIs back to their original form
-        umi_combination = groups_to_umis(umi_combination, umi_groups)
+        umi_combination = groups_to_umis(umi_combination, chr_groups)
 
     return umi_combination, achieved_af
 
@@ -349,11 +356,7 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
         a = len(reads_fwd) - b
         c = len(reads_rev) - d
 
-        try:
-            strand_bias = calculate_sb(a, b, c, d)
-        except ZeroDivisionError as error:
-            print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [internal error: {error.__class__.__name__}]{END}")
-            continue
+        strand_bias = calculate_sb(a, b, c, d)
 
         # Success
         added_vars += 1
@@ -448,9 +451,19 @@ def calculate_sb(a, b, c, d):
         d (int): Number of reads with the alternative allele in the reverse strand.
 
     Returns:
-        float: Strand bias.
+        float: Strand bias. 0 if there is no strand to compare against (e.g. no
+        forward-strand or no reverse-strand coverage at all at this locus).
     """
-    return abs((b / (a+b)) - (d / (c+d))) / ((b+d) / (a+b+c+d))
+    fwd_ratio = (b / (a+b)) if (a+b) > 0 else 0.0
+    rev_ratio = (d / (c+d)) if (c+d) > 0 else 0.0
+
+    total = a+b+c+d
+    mut_ratio = ((b+d) / total) if total > 0 else 0.0
+
+    if mut_ratio == 0:
+        return 0.0
+
+    return abs(fwd_ratio - rev_ratio) / mut_ratio
 
 
 def change_pos(pos, read):
