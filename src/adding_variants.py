@@ -259,7 +259,7 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
             var_coverage = len(umis)
 
             # Check the validity of each read
-            read_blacklist, umi_blacklist = check_read_validity(var_record, variant, covering_reads)
+            read_blacklist, umi_blacklist = check_read_validity(var_record, indel_record, variant, covering_reads)
 
             if len(covering_reads) == len(read_blacklist):
                 print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [no valid reads]{END}")
@@ -374,11 +374,14 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
     return var_record
 
 
-def check_read_validity(var_record, variant, covering_reads):
+def check_read_validity(var_record, indel_record, variant, covering_reads):
     """Check if the reads are valid for mutation.
 
     Args:
         var_record (dict): Dictionary containing the previously mutated reads.
+        indel_record (dict): Dictionary containing reads that already carry an indel
+        (introduced here or pre-existing), used to correct the variant's position for
+        reads with a soft-clip or indel before it - same as the actual mutation step.
         variant (Variant): Variant to be introduced.
         covering_reads (list): List of reads covering the variant.
 
@@ -409,18 +412,29 @@ def check_read_validity(var_record, variant, covering_reads):
             umi_blacklist.append(umi)
             continue
 
+        # Correct the variant's position for any indel/soft-clip already in the
+        # read (or previously introduced), exactly like the mutation step below
+        # does - otherwise seq_pos/cigar_pos would index into the wrong part of
+        # the read for such reads.
+        seq_pos = read.get_reference_positions().index(variant.pos0)
+
+        if read_id in indel_record[variant.chr][read.reference_start] or check_indel_cigar(read.cigarstring):
+            cigar_read = indel_record[variant.chr][read.reference_start][read_id] if read_id in indel_record[variant.chr][read.reference_start] else read
+            seq_pos, cigar_pos = change_pos(seq_pos, cigar_read)
+        else:
+            cigar_pos = seq_pos
+
         # If the variant is a MNV or a DEL, check that the read covers the whole variant
         if variant.type == "MNV" or variant.type == "DEL":
-            indel_pos = read.get_reference_positions().index(variant.pos0) + 1
+            indel_pos = seq_pos + 1
             length = len(read.seq)
 
             if indel_pos + variant.length > length:
                 read_blacklist.append(read)
                 umi_blacklist.append(umi)
                 continue
-                
-        seq_pos = read.get_reference_positions().index(variant.pos0)
-        var_cigar = expanded_cigar[seq_pos+1:seq_pos+variant.length+1]
+
+        var_cigar = expanded_cigar[cigar_pos+1:cigar_pos+variant.length+1]
 
         # If the variant is inside a clipped region, blacklist the UMI
         if "S" in var_cigar or "H" in var_cigar:
