@@ -11,7 +11,7 @@
 #-------------------------------------------------------------------------------
 
 __author__ = "@dgcamblor"
-__version__ = "1.2"
+__version__ = "1.3"
 
 import sys, os
 from subprocess import run

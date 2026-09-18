@@ -116,7 +116,16 @@ def write_reads(in_bam_file, out_bam_file, record, stats):
     cpus = cpu_count()  # Shortens computation time of counting reads
     total = int(run(f"samtools view -@ {cpus} -c {in_bam_file.filename.decode('utf-8')}", shell=True, capture_output=True).stdout.decode("utf-8").rstrip())
     written_reads, variant_reads = 0, 0
-    
+
+    # add_variants() leaves the file positioned wherever its last fetch() call
+    # was (e.g. if the last variant(s) hit an early continue - no coverage, no
+    # valid reads - which skips the reset() that otherwise follows a
+    # successfully-introduced variant). Without this reset, iterating below
+    # can silently yield zero reads if that last fetch left the file at/near
+    # the end (observed in practice for variants sorted last by position,
+    # e.g. on chrX, in low-coverage samples).
+    in_bam_file.reset()
+
     for read in in_bam_file:
         if read.reference_name in record and read.reference_start in record[read.reference_name]:
             read_id = get_read_id(read)
