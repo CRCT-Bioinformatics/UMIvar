@@ -250,3 +250,123 @@ def test_handle_groups_colon_separator_and_avoids_cross_locus_collision(
         by_qname = {r.query_name: r.query_sequence[9] for r in result_bam}
     # At locus 1 (pos0=109 -> index 9), AAAAAAAA and its 1-edit mate AAAAAAAT must agree
     assert by_qname["r1:AAAAAAAA"] == by_qname["r3:AAAAAAAT"]
+
+
+def test_add_variants_supports_sam_umi_tag_and_skips_untagged(tmp_path, make_read, make_bam):
+    np.random.seed(12)
+
+    r1 = make_read("read1", "A" * 20, "20M", pos0=100, is_reverse=False)
+    r1.set_tag("RX", "AAAA-CCCC")
+    r2 = make_read("read2", "A" * 20, "20M", pos0=100, is_reverse=True)
+    r2.set_tag("RX", "AAAA-CCCC")
+    r3 = make_read("read3", "A" * 20, "20M", pos0=100, is_reverse=False)
+    r3.set_tag("RX", "GGGG-TTTT")
+    r4_untagged = make_read("read4_no_rx", "A" * 20, "20M", pos0=100, is_reverse=True)
+
+    in_bam_path = make_bam([r1, r2, r3, r4_untagged], "rx_tagged.bam")
+    out_bam_path = tmp_path / "rx_out.bam"
+    out_csv_path = tmp_path / "rx_out.csv"
+
+    variants = [Variant("chr1", 105, "A", "G", af=0.5)]
+    stats = {"written_reads": 0, "variant_reads": 0, "added_variants": 0}
+
+    with (
+        pysam.AlignmentFile(in_bam_path, "rb") as in_bam,
+        pysam.AlignmentFile(out_bam_path, "wb", template=in_bam) as out_bam,
+        open(out_csv_path, "w") as out_csv,
+    ):
+        out_csv.write("chr,pos,ref,alt,af,cov,umis,sb\n")
+        record = add_variants(in_bam, variants, out_csv, stats, umi_tag="RX")
+        write_reads(in_bam, out_bam, record, stats)
+
+    assert stats["added_variants"] == 1
+    with pysam.AlignmentFile(out_bam_path, "rb") as result_bam:
+        by_qname = {r.query_name: r for r in result_bam}
+
+    # Both duplicates of the chosen RX family agree; untagged read stays unmutated
+    assert by_qname["read1"].query_sequence[4] == by_qname["read2"].query_sequence[4]
+    assert by_qname["read4_no_rx"].query_sequence[4] == "A"
+    assert out_csv_path.read_text().strip().splitlines()[1].startswith("chr1,105,A,G,0.5,2,1,")
+
+
+def test_handle_groups_with_sam_umi_tag(tmp_path, make_read, make_bam, monkeypatch):
+    from src.misc_utils import handle_groups
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tmp").mkdir()
+
+    r1 = make_read("pair1", "A" * 20, "20M", pos0=100, is_reverse=False)
+    r1.set_tag("RX", "AAAAAAAA")
+    r2 = make_read("pair2", "A" * 20, "20M", pos0=100, is_reverse=False)
+    r2.set_tag("RX", "AAAAAAAT")  # 1 edit away at same position
+    r3 = make_read("pair3", "A" * 20, "20M", pos0=100, is_reverse=True)
+    r3.set_tag("RX", "CCCCCCCC")
+
+    in_bam_path = make_bam([r1, r2, r3], "rx_groups.bam")
+    umi_groups = handle_groups("rx_groups", str(in_bam_path), edit_threshold=1, seed=12, umi_tag="RX")
+
+    assert umi_groups["chr1"]["pair1"] == umi_groups["chr1"]["pair2"]
+    assert umi_groups["chr1"]["pair1"] != umi_groups["chr1"]["pair3"]
+
+
+def test_md_and_nm_tags_updated_across_snv_ins_del(tmp_path, make_read, make_bam):
+    import subprocess
+    from pyfaidx import Fasta
+
+    ref_seq = "ACGTACGTACGTACGTACGTACGTACGTACGT"
+    fasta_path = tmp_path / "ref.fa"
+    fasta_path.write_text(f">chr1\n{ref_seq}\n")
+    pysam.faidx(str(fasta_path))
+
+    # Read 1 already has MD/NM (with a pre-existing mismatch at offset 2: T instead of G -> MD='2G17', NM=1)
+    seq1 = list(ref_seq[:20])
+    seq1[2] = "T"
+    r1 = make_read("r1_AAAA", "".join(seq1), "20M", pos0=0, is_reverse=False)
+    r1.set_tag("MD", "2G17")
+    r1.set_tag("NM", 1)
+
+    # Read 2 has NO MD/NM tags; will get them computed from ref_fasta
+    r2 = make_read("r2_CCCC", ref_seq[:20], "20M", pos0=0, is_reverse=True)
+
+    in_bam_path = make_bam([r1, r2], "mdnm.bam")
+    out_bam_no_fa = tmp_path / "mdnm_nofa.bam"
+    out_bam_with_fa = tmp_path / "mdnm_fa.bam"
+
+    # Mutate SNV (1-based pos 5: A->T), INS (pos 8: T->TCC), DEL (pos 12: TACG->T)
+    variants = [
+        Variant("chr1", 5, "A", "T", af=1.0),
+        Variant("chr1", 8, "T", "TCC", af=1.0),
+        Variant("chr1", 12, "TACG", "T", af=1.0),
+    ]
+
+    for out_path, fa_obj in [(out_bam_no_fa, None), (out_bam_with_fa, Fasta(str(fasta_path)))]:
+        stats = {"written_reads": 0, "variant_reads": 0, "added_variants": 0}
+        with (
+            pysam.AlignmentFile(in_bam_path, "rb") as in_bam,
+            pysam.AlignmentFile(out_path, "wb", template=in_bam) as out_bam,
+            open(tmp_path / f"{out_path.stem}.csv", "w") as out_csv,
+        ):
+            out_csv.write("chr,pos,ref,alt,af,cov,umis,sb\n")
+            record = add_variants(in_bam, variants, out_csv, stats, ref_fasta=fa_obj)
+            write_reads(in_bam, out_bam, record, stats)
+
+        # Verify against `samtools calmd` ground truth
+        calmd_path = tmp_path / f"{out_path.stem}_calmd.bam"
+        with open(calmd_path, "wb") as calmd_fh:
+            subprocess.run(["samtools", "calmd", "-b", str(out_path), str(fasta_path)], stdout=calmd_fh, stderr=subprocess.DEVNULL, check=True)
+
+        with pysam.AlignmentFile(out_path, "rb") as got_b, pysam.AlignmentFile(calmd_path, "rb") as exp_b:
+            got_by_name = {r.query_name: r for r in got_b}
+            exp_by_name = {r.query_name: r for r in exp_b}
+
+        # r1_AAAA must match samtools calmd in BOTH runs (even without -f!)
+        assert got_by_name["r1_AAAA"].get_tag("MD") == exp_by_name["r1_AAAA"].get_tag("MD")
+        assert got_by_name["r1_AAAA"].get_tag("NM") == exp_by_name["r1_AAAA"].get_tag("NM")
+
+        # r2_CCCC gets MD/NM when ref_fasta is provided, and leaves them absent when not
+        if fa_obj is not None:
+            assert got_by_name["r2_CCCC"].get_tag("MD") == exp_by_name["r2_CCCC"].get_tag("MD")
+            assert got_by_name["r2_CCCC"].get_tag("NM") == exp_by_name["r2_CCCC"].get_tag("NM")
+        else:
+            assert not got_by_name["r2_CCCC"].has_tag("MD")
+            assert not got_by_name["r2_CCCC"].has_tag("NM")

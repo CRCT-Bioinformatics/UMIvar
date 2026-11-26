@@ -18,9 +18,11 @@ class Variant:
         self.pos1 = pos1  # 1-based position (usual notation in VCF)
         self.pos0 = pos1 - 1  # 0-based position (python notation)
 
-        self.ref = ref
-        self.alt = alt
+        self.ref = ref.upper()
+        self.alt = alt.upper()
 
+        if af is not None and not (0.0 <= af <= 1.0):
+            raise ValueError(f"Allele frequency must be between 0 and 1, got {af} for {chr}:{pos1}{ref}>{alt}.")
         self.af = af
 
         self.type = self.get_type()
@@ -37,7 +39,7 @@ class Variant:
             self.indel_seq = self.ref[1:]
 
     def __str__(self):
-        if self.af:
+        if self.af is not None:
             return f"{self.chr}:{self.pos1}{self.ref}>{self.alt} (AF={self.af:.2f})"
         else:
             return f"{self.chr}:{self.pos1}{self.ref}>{self.alt}"
@@ -48,13 +50,14 @@ class Variant:
                self.ref == other.ref and \
                self.alt == other.alt
     
+    @staticmethod
+    def _chr_sort_key(chrom):
+        if chrom in CHR_ORDER:
+            return (0, CHR_ORDER.index(chrom), "")
+        return (1, len(CHR_ORDER), chrom)
+
     def __lt__(self, other):
-        if CHR_ORDER.index(self.chr) < CHR_ORDER.index(other.chr):
-            return True
-        elif CHR_ORDER.index(self.chr) == CHR_ORDER.index(other.chr):
-            return self.pos1 < other.pos1
-        else:
-            return False
+        return (self._chr_sort_key(self.chr), self.pos1) < (self._chr_sort_key(other.chr), other.pos1)
     
     def __hash__(self):
         return hash((self.chr, self.pos1, self.ref, self.alt))
@@ -65,9 +68,9 @@ class Variant:
             return "SNV"
         elif len(self.ref) == len(self.alt) != 1:
             return "MNV"
-        elif len(self.ref) > len(self.alt) and self.ref[0] == self.alt[0]:
+        elif len(self.ref) > len(self.alt) and len(self.alt) == 1 and self.ref[0] == self.alt[0]:
             return "DEL"
-        elif len(self.ref) < len(self.alt) and self.ref[0] == self.alt[0]:
+        elif len(self.ref) < len(self.alt) and len(self.ref) == 1 and self.ref[0] == self.alt[0]:
             return "INS"
         else:
             raise ValueError(f"Invalid variant type for variant: {self}. UMIvar only supports SNVs, MNVs, insertions and deletions.")

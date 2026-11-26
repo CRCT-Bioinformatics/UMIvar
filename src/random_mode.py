@@ -23,13 +23,15 @@ def get_positions(bam_path, n_pos, ref_fasta):
     all_pos = []
 
     # Iterate over the pileup columns (positions)
-    with pysam.AlignmentFile(bam_path, "r") as bam_file:
+    with pysam.AlignmentFile(bam_path, "rb") as bam_file:
         for pileupcolumn in bam_file.pileup():
+            if pileupcolumn.reference_name not in ref_fasta:
+                continue
             nucleotides = [nucleotide.upper() for nucleotide in pileupcolumn.get_query_sequences(add_indels=True)]
 
             # Only consider positions with all the nucleotides being the reference nucleotide
             ref_nucleotide = ref_fasta[pileupcolumn.reference_name][pileupcolumn.reference_pos].seq.upper()
-            if all(nucleotide == ref_nucleotide for nucleotide in nucleotides):
+            if ref_nucleotide in NUCLEOTIDES and all(nucleotide == ref_nucleotide for nucleotide in nucleotides):
                 all_pos.append((pileupcolumn.reference_name, pileupcolumn.reference_pos, pileupcolumn.n, ref_nucleotide))
 
     # Sort by the coverage of the position (third field)
@@ -40,13 +42,19 @@ def get_positions(bam_path, n_pos, ref_fasta):
     for pos in all_pos:
         if len(selected_pos) >= n_pos + EXTRA_POS:
             break
-        else:
-            # Check if the position is not too close to another chosen position
-            if all(abs(pos[1] - x[1]) > POS_DIFF for x in selected_pos):
-                selected_pos.append(pos)
+        # Check if the position is not too close to another chosen position on the same chromosome
+        if all(pos[0] != x[0] or abs(pos[1] - x[1]) > POS_DIFF for x in selected_pos):
+            selected_pos.append(pos)
 
-    # Randomly choose n_pos positions
-    random_indexes = np.random.choice(len(selected_pos), n_pos, replace=False)
+    if not selected_pos:
+        return []
+
+    sample_n = min(n_pos, len(selected_pos))
+    if sample_n < n_pos:
+        print(f"{YELLOW}WARNING: Only {sample_n} valid spaced positions available (requested {n_pos}).{END}")
+
+    # Randomly choose sample_n positions
+    random_indexes = np.random.choice(len(selected_pos), sample_n, replace=False)
     selected_pos = [selected_pos[i] for i in random_indexes]
 
     return selected_pos
@@ -87,8 +95,12 @@ def random_variants(bam_path, n_pos, ref_fasta_path):
             indel_length = np.random.choice(INDEL_LENGTHS)
 
             # Access the reference FASTA file to obtain the deleted sequence
-            ref = ref_fasta[chrom][pos1 - 1:pos1 + indel_length].seq.upper()
-            alt = ref[0]
+            del_ref = ref_fasta[chrom][pos1 - 1:pos1 + indel_length].seq.upper()
+            if len(del_ref) == indel_length + 1 and all(base in NUCLEOTIDES for base in del_ref):
+                ref = del_ref
+                alt = ref[0]
+            else:
+                alt = np.random.choice([n for n in NUCLEOTIDES if n != ref])
 
         af = np.random.choice(ALLELIC_FREQS)
         variants.append(Variant(chrom, pos1, ref, alt, af))

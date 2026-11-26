@@ -118,3 +118,45 @@ def test_cli_unindexed_bam_fails_cleanly(tmp_path):
 
     assert proc.returncode == 1
     assert "must be indexed" in proc.stdout
+
+
+def test_cli_umi_tag_rx_with_grouping_and_md_nm_updates(tmp_path):
+    out_bam = tmp_path / "rx_e2e.bam"
+
+    proc = _run_umivar(
+        ["-i", str(TEST_BAM), "-v", str(TEST_VARS), "-o", str(out_bam), "--umi-tag", "RX", "-e", "1", "-s", "12"],
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 0, f"CLI failed:\n{proc.stdout}\n{proc.stderr}"
+    assert out_bam.exists()
+    assert (tmp_path / "rx_e2e.csv").exists()
+
+    # Every mutated read carrying MD/NM in test.bam must have NM > 0 after indel/SNV introduction
+    with pysam.AlignmentFile(out_bam, "rb") as result_bam:
+        mutated_indels = [r for r in result_bam if r.cigarstring and ("3D" in r.cigarstring or "1I" in r.cigarstring)]
+    assert len(mutated_indels) > 0
+    assert all(r.get_tag("NM") > 0 for r in mutated_indels)
+
+
+def test_cli_umi_tag_fastq_preserves_tag_in_headers(tmp_path):
+    out_bam = tmp_path / "rx_fq.bam"
+
+    proc = _run_umivar(
+        ["-i", str(TEST_BAM), "-v", str(TEST_VARS), "-o", str(out_bam), "--umi-tag", "RX", "-t", "FASTQ"],
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 0, f"CLI failed:\n{proc.stdout}\n{proc.stderr}"
+    r1_first_header = (tmp_path / "rx_fq_R1.fastq").read_text().splitlines()[0]
+    assert "RX:Z:" in r1_first_header
+
+
+def test_cli_missing_umi_tag_exits_with_error(tmp_path):
+    proc = _run_umivar(
+        ["-i", str(TEST_BAM), "-v", str(TEST_VARS), "-o", str(tmp_path / "bad.bam"), "--umi-tag", "ZZ"],
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 1
+    assert "UMI tag 'ZZ' was not found" in proc.stdout

@@ -31,7 +31,32 @@ def get_umi_from_qname(read_qname):
     Returns:
         str: UMI
     """
-    return re.split("[^A-Z]", read_qname)[-1]
+    return re.split("[^A-Za-z]", read_qname)[-1]
+
+
+def get_umi_from_read(read, umi_tag=None):
+    """Extract a read's UMI from either a SAM tag (if specified) or its query name."""
+    if umi_tag is None:
+        return get_umi_from_qname(read.query_name)
+    if not read.has_tag(umi_tag):
+        return None
+    return str(read.get_tag(umi_tag))
+
+
+def _get_read_group_key(read, chrom, umi_groups, umi_tag=None):
+    """Resolve a read's group identifier (or raw UMI when ungrouped)."""
+    raw_umi = get_umi_from_read(read, umi_tag=umi_tag)
+    if raw_umi is None:
+        return None
+    if not umi_groups:
+        return raw_umi
+
+    chr_groups = umi_groups.get(chrom, {})
+    if read.query_name in chr_groups:
+        return chr_groups[read.query_name]
+    if raw_umi in chr_groups:
+        return chr_groups[raw_umi]
+    return raw_umi
 
 
 def get_read_id(read):
@@ -99,7 +124,7 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
     
     Args:
         variant (Variant): Variant to cover
-        umis (dict): Dictionary with the relative frequencies of the UMIs
+        umis (list): List of UMIs covering the variant
         umis_fwd (list): List of UMIs covering the variant in the forward strand
         umis_rev (list): List of UMIs covering the variant in the reverse strand
         umi_blacklist (list): List of UMIs to ignore
@@ -108,8 +133,8 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
 
     Returns:
         tuple: Tuple with the following elements:
-            achieved_af (float): Best allelic frequency
             umi_combination (list): List of UMIs to use
+            achieved_af (float): Best allelic frequency
     """
     if umi_groups:
         # UMI groups are scoped per chromosome (umi_groups[variant.chr]) so that
@@ -123,45 +148,49 @@ def get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_gr
         umis_rev = umis_to_groups(umis_rev, chr_groups)
         umi_blacklist = umis_to_groups(umi_blacklist, chr_groups)
 
+    if not umis:
+        return [], 0
+
+    blacklist_set = set(umi_blacklist)
+    available_umis = [umi for umi in umis if umi not in blacklist_set]
+
     if variant.af == 0:
         achieved_af = 0
         umi_combination = []
     
     elif variant.af == 1:
         # Use all possible UMIs
-        umi_combination = [umi for umi in umis if umi not in umi_blacklist]  # List of all available UMIs
-        achieved_af = (len(umi_combination) / len(umis)) if umis else 0
+        umi_combination = available_umis
+        achieved_af = len(umi_combination) / len(umis)
     
     else:
-        ind_freq = 1/len(umis)
-        achieved_af = 0
-        available_umis = [umi for umi in umis if umi not in umi_blacklist]
+        if not available_umis:
+            print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [no valid UMIs]{END}")
+            return [], 0
 
-        for i in range(1, len(available_umis)):
-            achieved_af += ind_freq
-            # If the current AF is greater than the target AF, evaluate it and the previous one
-            # The closest will be selected
-            if achieved_af >= variant.af:
-                diff_curr = abs(achieved_af - variant.af)
-                diff_prev = abs((achieved_af - ind_freq) - variant.af)
-                if diff_curr < diff_prev: 
-                    n_umis = i
-                elif diff_curr > diff_prev:
-                    n_umis = i - 1
-            
+        total_umis = len(umis)
+        ind_freq = 1 / total_umis
+
+        for i in range(1, len(available_umis) + 1):
+            curr_af = i / total_umis
+            # If the current AF reaches or exceeds target AF, pick the closest of i and i - 1
+            if curr_af >= variant.af:
+                prev_af = (i - 1) / total_umis
+                diff_curr = abs(curr_af - variant.af)
+                diff_prev = abs(prev_af - variant.af)
+                n_umis = i if diff_curr <= diff_prev else i - 1
                 break
-        # If the for loop finishes, use all the UMIs
         else:
             n_umis = len(available_umis)
-            achieved_af = n_umis * ind_freq
 
         if n_umis == 0:
-            achieved_af = ind_freq
             n_umis = 1
             print(f"{YELLOW}WARNING: Variant {variant} cannot be introduced at specified AF [too low], increasing AF to minimum ({ind_freq}){END}")
 
+        achieved_af = n_umis / total_umis
+
         # Get a combination of UMIs that achieves the best target AF
-        umi_combination = choose_umis(umis_fwd, umis_rev, n_umis, umi_blacklist)
+        umi_combination = choose_umis(umis_fwd, umis_rev, n_umis, blacklist_set)
 
     if umi_groups:  # Convert the UMIs back to their original form
         umi_combination = groups_to_umis(umi_combination, chr_groups)
@@ -176,13 +205,16 @@ def choose_umis(umis_fwd, umis_rev, n_umis, umi_blacklist):
         umis_fwd (list): List of UMIs that are on the forward strand
         umis_rev (list): List of UMIs that are on the reverse strand
         n_umis (int): Number of UMIs to use
-        umi_blacklist (list): List of UMIs to ignore
+        umi_blacklist (iterable): UMIs to ignore
 
     Returns:
-        umi_combination (list): List of frequencies of the UMIs to use
+        umi_combination (list): List of UMIs to use
     """
-    possible_fwd = [umi for umi in umis_fwd if umi not in umi_blacklist]
-    possible_rev = [umi for umi in umis_rev if umi not in umi_blacklist]
+    blacklist_set = set(umi_blacklist)
+    possible_fwd = [umi for umi in umis_fwd if umi not in blacklist_set]
+    possible_rev = [umi for umi in umis_rev if umi not in blacklist_set]
+    fwd_set = set(possible_fwd)
+    rev_set = set(possible_rev)
     umi_combination = []
 
     # Choose randomly between the forward and reverse strands until the number of UMIs is reached
@@ -191,28 +223,129 @@ def choose_umis(umis_fwd, umis_rev, n_umis, umi_blacklist):
             fwd_umi = np.random.choice(possible_fwd)
             umi_combination.append(fwd_umi)
             possible_fwd.remove(fwd_umi)
-            if fwd_umi in possible_rev:
+            fwd_set.discard(fwd_umi)
+            if fwd_umi in rev_set:
                 possible_rev.remove(fwd_umi)
+                rev_set.discard(fwd_umi)
 
         elif len(possible_fwd) < len(possible_rev):
             rev_umi = np.random.choice(possible_rev)
             umi_combination.append(rev_umi)
             possible_rev.remove(rev_umi)
-            if rev_umi in possible_fwd:
+            rev_set.discard(rev_umi)
+            if rev_umi in fwd_set:
                 possible_fwd.remove(rev_umi)
+                fwd_set.discard(rev_umi)
 
         else:
-            umi = np.random.choice(unique_umis(possible_fwd + possible_rev))
+            pool = unique_umis(possible_fwd + possible_rev)
+            if not pool:
+                break
+            umi = np.random.choice(pool)
             umi_combination.append(umi)
-            if umi in possible_fwd:
+            if umi in fwd_set:
                 possible_fwd.remove(umi)
-            if umi in possible_rev:
+                fwd_set.discard(umi)
+            if umi in rev_set:
                 possible_rev.remove(umi)
+                rev_set.discard(umi)
                 
     return umi_combination
 
 
-def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
+def _resolve_read_pos(read, pos0):
+    """Return (seq_pos, cigar_pos) in `read` for 0-based reference position `pos0`."""
+    seq_pos = read.get_reference_positions().index(pos0)
+    if check_indel_cigar(read.cigarstring):
+        return change_pos(seq_pos, read)
+    return seq_pos, seq_pos
+
+
+def _extract_ref_bases(read, ref_fasta=None):
+    """Build a {ref_pos0: ref_base} map covering `read` from FASTA or existing MD tag."""
+    if ref_fasta is not None and read.reference_name in ref_fasta:
+        start = read.reference_start
+        end = read.reference_end
+        if start is not None and end is not None and end > start:
+            ref_seq = str(ref_fasta[read.reference_name][start:end].seq).upper()
+            return {start + i: base for i, base in enumerate(ref_seq)}
+    if read.has_tag("MD"):
+        return {
+            rpos: ref_base.upper()
+            for _, rpos, ref_base in read.get_aligned_pairs(with_seq=True)
+            if rpos is not None and ref_base is not None
+        }
+    return None
+
+
+def _compute_md_nm(read, ref_bases):
+    """Compute SAM-spec MD string and NM edit distance for a mutated alignment."""
+    seq = read.query_sequence.upper()
+    q_idx = 0
+    r_idx = read.reference_start
+    match_run = 0
+    md_parts = []
+    nm = 0
+
+    for op, length in read.cigartuples:
+        if op in (0, 7, 8):  # M, =, X
+            for _ in range(length):
+                rb = ref_bases[r_idx]
+                qb = seq[q_idx]
+                if qb == rb:
+                    match_run += 1
+                else:
+                    md_parts.append(str(match_run))
+                    md_parts.append(rb)
+                    match_run = 0
+                    nm += 1
+                q_idx += 1
+                r_idx += 1
+        elif op == 1:  # I
+            nm += length
+            q_idx += length
+        elif op == 2:  # D
+            md_parts.append(str(match_run))
+            match_run = 0
+            del_seq = "".join(ref_bases[r_idx + k] for k in range(length))
+            md_parts.append("^" + del_seq)
+            nm += length
+            r_idx += length
+        elif op == 3:  # N
+            r_idx += length
+        elif op == 4:  # S
+            q_idx += length
+
+    md_parts.append(str(match_run))
+    return "".join(md_parts), nm
+
+
+def _update_alignment_tags(read, ref_bases, orig_seq, seq_pos, variant, has_md, has_nm, has_ref_fasta):
+    """Update MD and NM tags on a mutated read when reference context or tags are available."""
+    if ref_bases is not None:
+        md, nm = _compute_md_nm(read, ref_bases)
+        if has_md or has_ref_fasta:
+            read.set_tag("MD", md)
+        if has_nm or has_md or has_ref_fasta:
+            read.set_tag("NM", nm)
+    elif has_nm:
+        if variant.type == "INS":
+            nm_delta = variant.length
+        elif variant.type == "DEL":
+            deleted_orig = orig_seq[seq_pos + 1:seq_pos + 1 + variant.length].upper()
+            deleted_ref = variant.ref[1:]
+            orig_mismatches = sum(1 for a, b in zip(deleted_orig, deleted_ref) if a != b)
+            nm_delta = variant.length - orig_mismatches
+        else:
+            orig_span = orig_seq[seq_pos:seq_pos + variant.length].upper()
+            nm_delta = sum(
+                (alt_b != ref_b) - (orig_b != ref_b)
+                for orig_b, ref_b, alt_b in zip(orig_span, variant.ref, variant.alt)
+            )
+        read.set_tag("NM", max(0, int(read.get_tag("NM")) + nm_delta))
+
+
+def add_variants(bam_file, variants, var_file, stats, umi_groups=None, umi_tag=None, ref_fasta=None):
     """Adds variants in the reads of a BAM file. The variants are introduced in the reads
     covering the variant position. The reads are mutated in such a way that the allele frequency of the
     variant is as close as possible to the specified allele frequency.
@@ -223,9 +356,13 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
     Args:
         bam_file (pysam.AlignmentFile): BAM file containing the reads to mutate
         variants (list): List of variants to introduce
-        var_file (str): Path to the file where the mutated reads will be stored
+        var_file (file): Open file handle where introduced variants are written
         stats (dict): Dictionary containing the statistics of the program.
-        umi_groups (dict): Dictionary containing the groups of UMIs. If None, the UMIs will not be grouped.
+        umi_groups (dict): Dictionary containing the groups of UMIs or read-to-group mappings
+        keyed by chromosome. If None, raw UMIs are used directly.
+        umi_tag (str, optional): SAM tag containing the UMI (e.g. "RX"). If None, UMIs are
+        extracted from read query names.
+        ref_fasta (pyfaidx.Fasta, optional): Reference FASTA for computing/updating MD and NM tags.
 
     Returns:
         dict: A dictionary containing, for each chromosome, the IDs of the reads that have been mutated and 
@@ -251,28 +388,48 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
             reads_fwd = [read for read in covering_reads if not read.is_reverse]
             reads_rev = [read for read in covering_reads if read.is_reverse]
 
-            # Get the UMIs from the IDs of each read covering the variant
-            umis = unique_umis([get_umi_from_qname(read.query_name) for read in covering_reads])
-            umis_fwd = unique_umis([get_umi_from_qname(read.query_name) for read in reads_fwd])
-            umis_rev = unique_umis([get_umi_from_qname(read.query_name) for read in reads_rev])
+            # Resolve each read's UMI or UMI-tools cluster key at this locus
+            read_keys = [_get_read_group_key(read, variant.chr, umi_groups, umi_tag=umi_tag) for read in covering_reads]
+            umis = unique_umis([key for key in read_keys if key is not None])
+            umis_fwd = unique_umis([
+                key for key in (_get_read_group_key(read, variant.chr, umi_groups, umi_tag=umi_tag) for read in reads_fwd)
+                if key is not None
+            ])
+            umis_rev = unique_umis([
+                key for key in (_get_read_group_key(read, variant.chr, umi_groups, umi_tag=umi_tag) for read in reads_rev)
+                if key is not None
+            ])
 
             var_coverage = len(umis)
 
             # Check the validity of each read
-            read_blacklist, umi_blacklist = check_read_validity(var_record, indel_record, variant, covering_reads)
+            read_blacklist, umi_blacklist = check_read_validity(var_record, indel_record, variant, covering_reads, umi_tag=umi_tag)
 
             if len(covering_reads) == len(read_blacklist):
                 print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [no valid reads]{END}")
                 continue
 
-            # Get the UMIs to be mutated
-            umis_to_mutate, achieved_af = get_umi_combination(variant, umis, umis_fwd, umis_rev, umi_blacklist, umi_groups)
+            key_blacklist = (
+                unique_umis([
+                    key for key in (_get_read_group_key(read, variant.chr, umi_groups, umi_tag=umi_tag) for read in read_blacklist)
+                    if key is not None
+                ])
+                if umi_groups
+                else umi_blacklist
+            )
 
-            if not umis_to_mutate and not umis:
-                print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [no reads]{END}")
+            # Keys are already resolved to group IDs at this locus, so pass umi_groups=None
+            umis_to_mutate, achieved_af = get_umi_combination(variant, umis, umis_fwd, umis_rev, key_blacklist)
+
+            if not umis_to_mutate and (not umis or variant.af > 0):
+                print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [no valid reads]{END}")
                 continue
 
-            reads_to_mutate = [read for read in covering_reads if get_umi_from_qname(read.query_name) in umis_to_mutate]
+            chosen_keys = set(umis_to_mutate)
+            reads_to_mutate = [
+                read for read, key in zip(covering_reads, read_keys)
+                if key is not None and key in chosen_keys
+            ]
 
             # Mutate the reads
             mut_strands = []  # Record the strands of the mutated reads 
@@ -284,18 +441,19 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
                 if read_id in var_record[variant.chr][read.reference_start]:
                     read = var_record[variant.chr][read.reference_start][read_id]
 
-                # Get the sequence of the read
-                seq = read.query_sequence
-                quals = read.query_qualities
+                # Snapshot original state and reference bases before modifying the read
+                orig_seq = read.query_sequence
+                orig_quals = read.query_qualities
+                orig_cigar = read.cigarstring
+                has_md = read.has_tag("MD")
+                has_nm = read.has_tag("NM")
+                ref_bases = _extract_ref_bases(read, ref_fasta) if (has_md or ref_fasta is not None) else None
 
-                # Get the position of the variant in the read
-                seq_pos = read.get_reference_positions().index(variant.pos0)
+                seq = orig_seq
+                quals = orig_quals
 
-                if read_id in indel_record[variant.chr][read.reference_start] or check_indel_cigar(read.cigarstring):
-                    cigar_read = indel_record[variant.chr][read.reference_start][read_id] if read_id in indel_record[variant.chr][read.reference_start] else read
-                    seq_pos, cigar_pos = change_pos(seq_pos, cigar_read)
-                else:
-                    cigar_pos = seq_pos
+                # Get the position of the variant in the read sequence and CIGAR
+                seq_pos, cigar_pos = _resolve_read_pos(read, variant.pos0)
 
                 # Mutate the base
                 if variant.type == "SNV" or variant.type == "INS":
@@ -306,45 +464,45 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
                     seq = seq[:seq_pos+1] + seq[seq_pos + variant.length + 1:]
 
                 # Change qualities for indels
-                if variant.type == "INS":
-                    new_quals = [np.random.choice(INS_QUALITIES) for _ in range(len(variant.alt) - 1)]
-                    new_quals = array.array('B', new_quals)
-                    quals = quals[:seq_pos + 1] + new_quals + quals[seq_pos + 1:]
-                elif variant.type == "DEL":
-                    quals = quals[:seq_pos + 1] + quals[seq_pos + variant.length + 1:]
+                if quals is not None:
+                    if variant.type == "INS":
+                        new_quals = [np.random.choice(INS_QUALITIES) for _ in range(len(variant.alt) - 1)]
+                        new_quals = array.array('B', new_quals)
+                        quals = quals[:seq_pos + 1] + new_quals + quals[seq_pos + 1:]
+                    elif variant.type == "DEL":
+                        quals = quals[:seq_pos + 1] + quals[seq_pos + variant.length + 1:]
 
-                # Change the CIGAR string for indels (SNVs are still a match)
+                # Change the CIGAR string for indels (SNVs/MNVs keep aligned matches)
                 if variant.type == "INS" or variant.type == "DEL":
-                    read.cigarstring = change_cigar(read.cigarstring, variant, cigar_pos)  
+                    read.cigarstring = change_cigar(read.cigarstring, variant, cigar_pos)
 
-                # NOTE: No need to modify the length of the read, as it is automatically
-                # changed when the sequence is changed
-
-                # Update the sequence and the qualities read
+                # Update the sequence and qualities
                 read.query_sequence = seq
                 read.query_qualities = quals
 
                 # Check if the read is valid after the mutation
                 if not valid_sim(read):
                     print(f"{YELLOW}WARNING: Read {read.query_name} has not been mutated correctly — skipped. {END}")
-
-                    # Delete the read from the record if it has been mutated
-                    if read_id in var_record[variant.chr][read.reference_start]:
-                        del var_record[variant.chr][read.reference_start][read_id]
-
+                    read.cigarstring = orig_cigar
+                    read.query_sequence = orig_seq
+                    read.query_qualities = orig_quals
                     continue
+
+                # Keep MD and NM tags consistent with the mutated alignment
+                _update_alignment_tags(
+                    read, ref_bases, orig_seq, seq_pos, variant,
+                    has_md, has_nm, ref_fasta is not None
+                )
 
                 # Add the read to the record
                 var_record[variant.chr][read.reference_start][read_id] = read
 
-                # Add the read to the indel record if it contains an indel
+                # Add the read to the indel record if it contains an indel/clip
                 if check_indel_cigar(read.cigarstring):
                     indel_record[variant.chr][read.reference_start][read_id] = read
 
                 # Get the strand of the read
                 mut_strands += ["-"] if read.is_reverse else ["+"]
-
-                bam_file.reset()
 
         except Exception as error:
             print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [internal error: {error.__class__.__name__}]{END}")
@@ -374,7 +532,7 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None):
     return var_record
 
 
-def check_read_validity(var_record, indel_record, variant, covering_reads):
+def check_read_validity(var_record, indel_record, variant, covering_reads, umi_tag=None):
     """Check if the reads are valid for mutation.
 
     Args:
@@ -384,12 +542,14 @@ def check_read_validity(var_record, indel_record, variant, covering_reads):
         reads with a soft-clip or indel before it - same as the actual mutation step.
         variant (Variant): Variant to be introduced.
         covering_reads (list): List of reads covering the variant.
+        umi_tag (str, optional): SAM tag containing the UMI (e.g. "RX").
 
     Returns:
         tuple: Tuple containing the blacklisted reads and the blacklisted UMIs.
     """
     read_blacklist = []
     umi_blacklist = []
+    blacklisted_umi_set = set()
 
     for read in covering_reads:
         read_id = get_read_id(read)
@@ -398,11 +558,15 @@ def check_read_validity(var_record, indel_record, variant, covering_reads):
         if read_id in var_record[variant.chr][read.reference_start]:
             read = var_record[variant.chr][read.reference_start][read_id]
 
-        umi = get_umi_from_qname(read.query_name)
+        umi = get_umi_from_read(read, umi_tag=umi_tag)
+        if umi is None:
+            read_blacklist.append(read)
+            continue
+
         expanded_cigar = expand_cigar(read.cigarstring)
 
         # If the UMI has already been blacklisted, skip the read
-        if umi in umi_blacklist:
+        if umi in blacklisted_umi_set:
             read_blacklist.append(read)
             continue
 
@@ -410,36 +574,34 @@ def check_read_validity(var_record, indel_record, variant, covering_reads):
         if variant.pos0 not in read.get_reference_positions():
             read_blacklist.append(read)
             umi_blacklist.append(umi)
+            blacklisted_umi_set.add(umi)
             continue
 
-        # Correct the variant's position for any indel/soft-clip already in the
-        # read (or previously introduced), exactly like the mutation step below
-        # does - otherwise seq_pos/cigar_pos would index into the wrong part of
-        # the read for such reads.
-        seq_pos = read.get_reference_positions().index(variant.pos0)
+        seq_pos, cigar_pos = _resolve_read_pos(read, variant.pos0)
+        seq_len = len(read.query_sequence)
 
-        if read_id in indel_record[variant.chr][read.reference_start] or check_indel_cigar(read.cigarstring):
-            cigar_read = indel_record[variant.chr][read.reference_start][read_id] if read_id in indel_record[variant.chr][read.reference_start] else read
-            seq_pos, cigar_pos = change_pos(seq_pos, cigar_read)
-        else:
-            cigar_pos = seq_pos
-
-        # If the variant is a MNV or a DEL, check that the read covers the whole variant
-        if variant.type == "MNV" or variant.type == "DEL":
-            indel_pos = seq_pos + 1
-            length = len(read.seq)
-
-            if indel_pos + variant.length > length:
+        if variant.type == "MNV":
+            if seq_pos + variant.length > seq_len or cigar_pos + variant.length > len(expanded_cigar):
                 read_blacklist.append(read)
                 umi_blacklist.append(umi)
+                blacklisted_umi_set.add(umi)
                 continue
+            var_cigar = expanded_cigar[cigar_pos:cigar_pos + variant.length]
+        elif variant.type == "DEL":
+            if seq_pos + 1 + variant.length > seq_len or cigar_pos + 1 + variant.length > len(expanded_cigar):
+                read_blacklist.append(read)
+                umi_blacklist.append(umi)
+                blacklisted_umi_set.add(umi)
+                continue
+            var_cigar = expanded_cigar[cigar_pos + 1:cigar_pos + 1 + variant.length]
+        else:
+            var_cigar = expanded_cigar[cigar_pos:cigar_pos + 1]
 
-        var_cigar = expanded_cigar[cigar_pos+1:cigar_pos+variant.length+1]
-
-        # If the variant is inside a clipped region, blacklist the UMI
-        if "S" in var_cigar or "H" in var_cigar:
+        # Every base spanned by an SNV/MNV/INS anchor or DEL span must be an aligned match
+        if any(op not in ("M", "=", "X") for op in var_cigar):
             read_blacklist.append(read)
             umi_blacklist.append(umi)
+            blacklisted_umi_set.add(umi)
             continue
 
     return read_blacklist, umi_blacklist
@@ -450,9 +612,15 @@ def valid_sim(read):
     if the length of the CIGAR string matches the length of the sequence."""
     expanded_cigar = expand_cigar(read.cigarstring)
 
-    cigar_length = len(expanded_cigar) - expanded_cigar.count("D") - expanded_cigar.count("H")
+    cigar_length = (
+        len(expanded_cigar)
+        - expanded_cigar.count("D")
+        - expanded_cigar.count("H")
+        - expanded_cigar.count("N")
+        - expanded_cigar.count("P")
+    )
 
-    return cigar_length == len(read.seq)
+    return cigar_length == len(read.query_sequence)
 
 
 def calculate_sb(a, b, c, d):
@@ -481,52 +649,40 @@ def calculate_sb(a, b, c, d):
 
 
 def change_pos(pos, read):
-    """Change the position of a variant in a read if an indel has been introduced (or is
-    already present in the read). Deletions decrease the position of the variant, 
-    while insertions increase it.
-
-    Position in sequence and position in CIGAR string are handled separately,
-    to comply with the pysam API.
+    """Resolve the 0-based query sequence index and expanded-CIGAR index for the
+    `pos`-th aligned reference base (`M`, `=`, `X`) in `read`, accounting for any
+    preceding clips, insertions, deletions, or skips while ignoring downstream ops.
     
     Args:
-        pos (int): Intended position of the variant in the read.
+        pos (int): 0-based index in `read.get_reference_positions()`.
         read (pysam.AlignedSegment): Read containing the variant.
     
     Returns:
-        tuple: Tuple with the following elements:
-            int: New position of the variant in the read.
-            int: New position of the variant in the CIGAR string.
+        tuple: (seq_pos, cigar_pos)
     """
-    new_pos, cigar_pos = pos, pos 
+    seq_pos = 0
+    cigar_pos = 0
+    aligned_idx = 0
 
-    expanded_cigar = expand_cigar(read.cigarstring)
-
-    search_clipping = True
-
-    for elem in expanded_cigar:
-        if elem == "S" and search_clipping:
-            new_pos += 1
+    for elem in expand_cigar(read.cigarstring):
+        if elem in ("M", "=", "X"):
+            if aligned_idx == pos:
+                return seq_pos, cigar_pos
+            aligned_idx += 1
+            seq_pos += 1
+            cigar_pos += 1
+        elif elem in ("S", "I"):
+            seq_pos += 1
+            cigar_pos += 1
+        elif elem in ("D", "N", "H", "P"):
             cigar_pos += 1
 
-        elif elem == "D":
-            search_clipping = False
-            new_pos += 0
-            cigar_pos += 1
-
-        elif elem == "I":
-            search_clipping = False
-            new_pos += 1
-            cigar_pos += 1
-
-        else:
-            search_clipping = False    
-
-    return new_pos, cigar_pos
+    return seq_pos, cigar_pos
 
 
 def check_indel_cigar(cigar):
-    """Return True if the CIGAR string contains an indel"""
-    return "I" in cigar or "D" in cigar or "S" in cigar
+    """Return True if the CIGAR string contains an indel, clip, skip, or pad."""
+    return any(op in cigar for op in ("I", "D", "S", "H", "N", "P"))
 
 
 def change_cigar(cigar, variant, pos):

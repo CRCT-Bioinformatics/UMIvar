@@ -11,13 +11,14 @@
 #-------------------------------------------------------------------------------
 
 __author__ = "@dgcamblor"
-__version__ = "1.3"
+__version__ = "1.4"
 
 import sys, os
 from subprocess import run
 import argparse
 from timeit import default_timer as timer
 
+from pyfaidx import Fasta
 import pysam
 import numpy as np
 
@@ -29,7 +30,7 @@ from src.adding_variants import add_variants
 from src.check_utils import check_dependencies, check_dirs
 from src.constants import *
 from src.io_functions import extract_variants, write_reads, handle_ontarget, print_stats, get_outputs
-from src.misc_utils import handle_groups
+from src.misc_utils import handle_groups, validate_umi_tag
 from src.random_mode import random_variants
 
 
@@ -44,8 +45,9 @@ def parse_args():
     parser.add_argument("-o", "--output", help="Path to the output file.", required=False, default=None)
     parser.add_argument("-t", "--output_type", help="Type of the output file (BAM, SORTED_BAM, FASTQ).", required=False, default="BAM")
     parser.add_argument("-b", "--bed", help="BED file with the target regions to delimit the file.", required=False)
-    parser.add_argument("-f", "--ref_fasta", help="Reference FASTA file. Optional: only needed in the random generation of variants (numeric input in -v).", required=False)
+    parser.add_argument("-f", "--ref_fasta", help="Reference FASTA file. Required in random mode; optional in CSV/VCF mode to compute/update MD and NM tags.", required=False)
     parser.add_argument("-e", "--edit_threshold", help="Edit distance threshold for the UMI-tools grouping algorithm.", type=int, required=False)
+    parser.add_argument("-u", "--umi_tag", "--umi-tag", dest="umi_tag", help="SAM tag containing the UMI (e.g. RX or MI). If omitted, UMIs are extracted from read query names.", required=False, default=None)
     parser.add_argument("-s", "--seed", help="Seed for the random number generators.", type=int, default=12)
 
     return parser.parse_args()
@@ -70,8 +72,10 @@ def main():
     if random_mode and not args.ref_fasta:
         print(f"{RED}ERROR:{END} Reference FASTA file is required in random mode. Use -f.")
         sys.exit(1)
-    elif not random_mode and args.ref_fasta:
-        print(f"{YELLOW}WARNING:{END} Reference FASTA file is not required in non-random mode. Ignoring -f."); print()
+
+    if args.edit_threshold is not None and args.edit_threshold < 0:
+        print(f"{RED}ERROR:{END} Edit distance threshold must be >= 0.")
+        sys.exit(1)
 
     # Check dependencies
     extra_depends = []
@@ -95,17 +99,17 @@ def main():
 
     t0 = timer()
 
-    in_bam_name = args.input_bam.split("/")[-1].split(".")[0]
+    in_bam_name = os.path.basename(args.input_bam).split(".")[0]
 
     # Handle output files
     output_dir, sample_name, output_bam = get_outputs(in_bam_name, args.output)
-    output_var = output_bam.replace(".bam", ".csv")  # Output CSV file with the introduced variants
+    output_var = f"{output_dir}/{sample_name}.csv"  # Output CSV file with the introduced variants
 
     print(f"{BLUE}Sample:{END} {in_bam_name}")
     print(f"{BLUE}Variants:{END} {args.variants} {'(random)' if random_mode else ''}")
     print(f"{BLUE}Target type:{END} {'on target' if args.bed else 'whole BAM'}")
     print(f"{BLUE}Output type:{END} {args.output_type}")
-    print(f"{BLUE}Output path:{END} {output_bam.replace('.bam', '')}")
+    print(f"{BLUE}Output path:{END} {output_dir}/{sample_name}")
     print()
 
     step = 1
@@ -119,15 +123,24 @@ def main():
     # The input BAM file will be the on-target BAM file if the user wants to
     in_bam_path = f"tmp/{in_bam_name}_ontarget.sorted.bam" if args.bed else args.input_bam
 
+    if args.umi_tag:
+        try:
+            validate_umi_tag(in_bam_path, args.umi_tag)
+        except ValueError as exc:
+            print(f"{RED}ERROR:{END} {exc}")
+            sys.exit(1)
+
     # Obtain umi-tools groups
     if args.edit_threshold:
         print(f"{BLUE}[{step}] Obtaining UMI-tools groups...{END}"); step += 1
 
-        umi_groups = handle_groups(in_bam_name, in_bam_path, args.edit_threshold, args.seed)
+        umi_groups = handle_groups(in_bam_name, in_bam_path, args.edit_threshold, args.seed, umi_tag=args.umi_tag)
 
         print()
     else:
         umi_groups = None
+
+    ref_fasta = Fasta(args.ref_fasta) if args.ref_fasta else None
 
     # Obtain the variants to introduce
     if random_mode:
@@ -144,12 +157,16 @@ def main():
         pysam.AlignmentFile(output_bam, "wb", template=in_bam_file) as out_bam_file,
         open(output_var, "w") as out_var_file):
 
+        if not in_bam_file.has_index():
+            print(f"{RED}ERROR:{END} Input BAM file '{in_bam_path}' must be indexed (.bai/.csi).")
+            sys.exit(1)
+
         out_var_file.write("chr,pos,ref,alt,af,cov,umis,sb\n")
 
         # For each variant, introduce it in its covering reads from the BAM file
         print(f"{BLUE}[{step}] Introducing variants...{END}"); step += 1
 
-        record = add_variants(in_bam_file, variants, out_var_file, stats, umi_groups)
+        record = add_variants(in_bam_file, variants, out_var_file, stats, umi_groups, umi_tag=args.umi_tag, ref_fasta=ref_fasta)
 
         print()
 
@@ -178,7 +195,10 @@ def main():
         print(f"{BLUE}[{step}] Producing FASTQ files...{END}"); step += 1
         print()
 
-        run(f"{TO_FASTQ} -i {output_bam_sorted}", shell=True)
+        fastq_cmd = [TO_FASTQ, "-i", output_bam_sorted]
+        if args.umi_tag:
+            fastq_cmd.extend(["-t", args.umi_tag])
+        run(fastq_cmd, check=True)
 
         # Remove the sorted BAM file
         os.remove(output_bam_sorted)

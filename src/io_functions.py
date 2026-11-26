@@ -26,13 +26,11 @@ def get_outputs(bam_name, output_file=None):
     if not output_file:  # Default output path
         output_dir = "results"
         sample_name = f"{bam_name}_UV"
-        if not os.path.exists(output_dir):
-            os.mkdir(output_dir)
-
     else:  # Custom output path
-        output_dir = "/".join(output_file.split("/")[:-1])
-        sample_name = output_file.split("/")[-1].split(".")[0]
-    
+        output_dir = os.path.dirname(output_file) or "."
+        sample_name = os.path.basename(output_file).split(".")[0]
+
+    os.makedirs(output_dir, exist_ok=True)
     output_bam = f"{output_dir}/{sample_name}.bam"
 
     return output_dir, sample_name, output_bam
@@ -46,11 +44,23 @@ def create_ontarget(bed_file, bam_file):
         bed_file (file): path to BED file with the target regions.
         bam_file (file): path to BAM file with the reads.
     """
-    in_bam_name = bam_file.split("/")[-1].split(".")[0]
+    in_bam_name = os.path.basename(bam_file).split(".")[0]
+    ontarget_bam = f"tmp/{in_bam_name}_ontarget.bam"
+    ontarget_sorted = f"tmp/{in_bam_name}_ontarget.sorted.bam"
 
-    run(f"samtools view -b -L {bed_file} {bam_file} > tmp/{in_bam_name}_ontarget.bam", shell=True)
-    run(f"samtools sort tmp/{in_bam_name}_ontarget.bam -o tmp/{in_bam_name}_ontarget.sorted.bam", shell=True)
-    run(f"samtools index tmp/{in_bam_name}_ontarget.sorted.bam", shell=True)
+    with open(ontarget_bam, "wb") as out_fh:
+        run(["samtools", "view", "-b", "-L", bed_file, bam_file], stdout=out_fh, check=True)
+    run(["samtools", "sort", ontarget_bam, "-o", ontarget_sorted], check=True)
+    run(["samtools", "index", ontarget_sorted], check=True)
+
+
+def _parse_vcf_af(info_field):
+    """Extract the AF tag value from a VCF INFO column."""
+    for entry in info_field.split(";"):
+        if entry.startswith("AF="):
+            raw_af = entry[3:].split(",")[0]
+            return float(raw_af)
+    raise ValueError("Missing AF tag in VCF INFO field")
 
 
 def extract_variants(var_file):
@@ -67,8 +77,10 @@ def extract_variants(var_file):
 
     if var_file.name.endswith(".csv"):
         for line in var_file:
+            if not line.strip():
+                continue
             fields = line.rstrip().split(",")
-            if not fields[1].isnumeric():  # Check if it is a header (the pos field is not a number)
+            if len(fields) < 5 or not fields[1].isnumeric():  # Skip header or malformed line
                 continue
 
             try:
@@ -82,12 +94,12 @@ def extract_variants(var_file):
             
     elif var_file.name.endswith(".vcf"):
         for line in var_file:
-            if line.startswith("#"):
+            if not line.strip() or line.startswith("#"):
                 continue
             fields = line.rstrip().split("\t")
-            af = float(fields[7].split("AF=")[1].split(";")[0])
 
             try:
+                af = _parse_vcf_af(fields[7])
                 variants.append(Variant(chr = fields[0], 
                                         pos1 = int(fields[1]),
                                         ref = fields[3], 
@@ -114,8 +126,10 @@ def write_reads(in_bam_file, out_bam_file, record, stats):
         dict: Dictionary with the number of reads and variants written.
     """
     cpus = cpu_count()  # Shortens computation time of counting reads
-    total = int(run(f"samtools view -@ {cpus} -c {in_bam_file.filename.decode('utf-8')}", shell=True, capture_output=True).stdout.decode("utf-8").rstrip())
+    in_bam_path = in_bam_file.filename.decode("utf-8") if isinstance(in_bam_file.filename, bytes) else in_bam_file.filename
+    total = int(run(["samtools", "view", "-@", str(cpus), "-c", in_bam_path], check=True, capture_output=True, text=True).stdout.strip())
     written_reads, variant_reads = 0, 0
+    report_step = max(1, total // 100)
 
     # add_variants() leaves the file positioned wherever its last fetch() call
     # was (e.g. if the last variant(s) hit an early continue - no coverage, no
@@ -141,7 +155,8 @@ def write_reads(in_bam_file, out_bam_file, record, stats):
             out_bam_file.write(read)
             written_reads += 1
 
-        print(f"Progress: {written_reads}/{total} ({written_reads/total*100:.2f}%)", end="\r")
+        if total > 0 and (written_reads % report_step == 0 or written_reads == total):
+            print(f"Progress: {written_reads}/{total} ({written_reads/total*100:.2f}%)", end="\r")
 
     stats["written_reads"] = written_reads
     stats["variant_reads"] = variant_reads

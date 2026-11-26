@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up conda environment
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          environment-name: umivar
+          cache-downloads: true
+
+      - name: Run pytest
+        run: pytest -v
+
+  docker:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t umivar:test .
+
+      - name: Smoke-test container from external working directory
+        run: |
+          mkdir -p "${RUNNER_TEMP}/umivar_out"
+          docker run --rm umivar:test --help
+          docker run --rm --entrypoint umivar umivar:test --help
+          docker run --rm \
+            -v "${{ github.workspace }}/tests/data:/data:ro" \
+            -v "${RUNNER_TEMP}/umivar_out:/work" \
+            -w /work \
+            umivar:test \
+            -i /data/test.bam \
+            -v /data/test_vars.csv \
+            -b /data/test_target.bed \
+            --umi-tag RX \
+            -e 1 \
+            -t FASTQ \
+            -o /work/sim.bam
+          test -s "${RUNNER_TEMP}/umivar_out/sim.csv"
+          test -s "${RUNNER_TEMP}/umivar_out/sim_R1.fastq"
+          test -s "${RUNNER_TEMP}/umivar_out/sim_R2.fastq"
