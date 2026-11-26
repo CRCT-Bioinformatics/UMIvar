@@ -1,6 +1,8 @@
 /src/__pycache__
-/test_data/*
-!/test_data/test_target.bed
-!/test_data/test_vars.csv
-!/test_data/test.bam*
+/tests/__pycache__
+/.pytest_cache
+/tests/data/*
+!/tests/data/test_target.bed
+!/tests/data/test_vars.csv
+!/tests/data/test.bam*
 /tmp
