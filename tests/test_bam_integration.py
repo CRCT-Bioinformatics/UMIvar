@@ -370,3 +370,39 @@ def test_md_and_nm_tags_updated_across_snv_ins_del(tmp_path, make_read, make_bam
         else:
             assert not got_by_name["r2_CCCC"].has_tag("MD")
             assert not got_by_name["r2_CCCC"].has_tag("NM")
+
+
+def test_add_variants_ignores_secondary_supplementary_and_qcfail_reads(
+    tmp_path, make_read, make_bam
+):
+    primary = make_read("r1_AAAA", "A" * 20, "20M", pos0=100, is_reverse=False)
+
+    # Heavily clipped supplementary/secondary/qcfail alignments at the same locus
+    # must neither blacklist the UMI nor inflate cov/sb.
+    supp = make_read("r1_AAAA", "A" * 20, "15S5M", pos0=105, is_reverse=False)
+    supp.flag |= 0x800
+    sec = make_read("r2_CCCC", "A" * 20, "5M15S", pos0=105, is_reverse=True)
+    sec.flag |= 0x100
+    qcf = make_read("r3_GGGG", "A" * 20, "20M", pos0=100, is_reverse=True)
+    qcf.flag |= 0x200
+
+    in_bam_path = make_bam([primary, supp, sec, qcf], "non_primary.bam")
+    out_bam_path = tmp_path / "non_primary_out.bam"
+    out_csv_path = tmp_path / "non_primary_out.csv"
+
+    # DEL at pos0=108..109 (1-based 109) would fail against 15S5M/5M15S if not filtered
+    variants = [Variant("chr1", 109, "AA", "A", af=1.0)]
+    stats = {"written_reads": 0, "variant_reads": 0, "added_variants": 0}
+
+    with (
+        pysam.AlignmentFile(in_bam_path, "rb") as in_bam,
+        pysam.AlignmentFile(out_bam_path, "wb", template=in_bam) as out_bam,
+        open(out_csv_path, "w") as out_csv,
+    ):
+        out_csv.write("chr,pos,ref,alt,af,cov,umis,sb\n")
+        record = add_variants(in_bam, variants, out_csv, stats)
+        write_reads(in_bam, out_bam, record, stats)
+
+    assert stats["added_variants"] == 1
+    assert stats["variant_reads"] == 1
+    assert out_csv_path.read_text().strip().splitlines()[1].startswith("chr1,109,AA,A,1.0,1,1,")

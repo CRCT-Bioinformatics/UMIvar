@@ -2,7 +2,7 @@
 
 import sys, os
 import json
-from subprocess import run
+from subprocess import CalledProcessError, PIPE, Popen, run
 
 from src.misc_utils import ontarget_hash
 from src.variant import Variant
@@ -37,21 +37,44 @@ def get_outputs(bam_name, output_file=None):
 
 
 def create_ontarget(bed_file, bam_file):
-    """Create a BAM file with only the reads that overlap the target regions.
-    Shortens computation time and memory usage.
+    """Create a BAM file with complete read pairs whose alignments overlap target regions.
+    Recovers mates lying outside the BED interval so paired-end FASTQ export never
+    silently discards boundary reads after simulation.
     
     Args:
-        bed_file (file): path to BED file with the target regions.
-        bam_file (file): path to BAM file with the reads.
+        bed_file (str): path to BED file with the target regions.
+        bam_file (str): path to BAM file with the reads.
     """
+    cpus = cpu_count()
     in_bam_name = os.path.basename(bam_file).split(".")[0]
+    qnames_file = f"tmp/{in_bam_name}_ontarget.qnames.txt"
     ontarget_bam = f"tmp/{in_bam_name}_ontarget.bam"
     ontarget_sorted = f"tmp/{in_bam_name}_ontarget.sorted.bam"
 
-    with open(ontarget_bam, "wb") as out_fh:
-        run(["samtools", "view", "-b", "-L", bed_file, bam_file], stdout=out_fh, check=True)
-    run(["samtools", "sort", ontarget_bam, "-o", ontarget_sorted], check=True)
-    run(["samtools", "index", ontarget_sorted], check=True)
+    seen_qnames = set()
+    cmd_qnames = ["samtools", "view", "-@", str(cpus), "-F", "0x904", "-L", bed_file, bam_file]
+    with Popen(cmd_qnames, stdout=PIPE, text=True) as proc:
+        with open(qnames_file, "w") as qfh:
+            for line in proc.stdout:
+                qname = line.split("\t", 1)[0]
+                if qname not in seen_qnames:
+                    seen_qnames.add(qname)
+                    qfh.write(f"{qname}\n")
+        rc = proc.wait()
+        if rc != 0:
+            raise CalledProcessError(rc, cmd_qnames)
+
+    if seen_qnames:
+        run(["samtools", "view", "-@", str(cpus), "-b", "-F", "0x904", "-N", qnames_file, "-o", ontarget_bam, bam_file], check=True)
+    else:
+        run(["samtools", "view", "-H", "-b", "-o", ontarget_bam, bam_file], check=True)
+
+    run(["samtools", "sort", "-@", str(cpus), ontarget_bam, "-o", ontarget_sorted], check=True)
+    run(["samtools", "index", "-@", str(cpus), ontarget_sorted], check=True)
+
+    for tmp_path in (qnames_file, ontarget_bam):
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 def _parse_vcf_af(info_field):

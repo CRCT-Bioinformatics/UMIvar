@@ -11,7 +11,7 @@
 #-------------------------------------------------------------------------------
 
 __author__ = "@dgcamblor"
-__version__ = "1.4"
+__version__ = "1.5"
 
 import sys, os
 from subprocess import run
@@ -22,8 +22,8 @@ from pyfaidx import Fasta
 import pysam
 import numpy as np
 
-# Add src to the path
-parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Add src to the path (resolve symlinks such as /usr/local/bin/umivar)
+parent_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, parent_dir)
 
 from src.adding_variants import add_variants

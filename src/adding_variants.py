@@ -60,8 +60,8 @@ def _get_read_group_key(read, chrom, umi_groups, umi_tag=None):
 
 
 def get_read_id(read):
-    """Get a unique identifier for a read, using all of its information"""
-    return hash(f"{read}")
+    """Get a unique identifier for a read alignment without serializing all tags."""
+    return hash((read.query_name, read.flag, read.reference_start))
 
 
 '''
@@ -220,18 +220,18 @@ def choose_umis(umis_fwd, umis_rev, n_umis, umi_blacklist):
     # Choose randomly between the forward and reverse strands until the number of UMIs is reached
     for _ in range(n_umis):
         if len(possible_fwd) > len(possible_rev):
-            fwd_umi = np.random.choice(possible_fwd)
+            idx = int(np.random.randint(len(possible_fwd)))
+            fwd_umi = possible_fwd.pop(idx)
             umi_combination.append(fwd_umi)
-            possible_fwd.remove(fwd_umi)
             fwd_set.discard(fwd_umi)
             if fwd_umi in rev_set:
                 possible_rev.remove(fwd_umi)
                 rev_set.discard(fwd_umi)
 
         elif len(possible_fwd) < len(possible_rev):
-            rev_umi = np.random.choice(possible_rev)
+            idx = int(np.random.randint(len(possible_rev)))
+            rev_umi = possible_rev.pop(idx)
             umi_combination.append(rev_umi)
-            possible_rev.remove(rev_umi)
             rev_set.discard(rev_umi)
             if rev_umi in fwd_set:
                 possible_fwd.remove(rev_umi)
@@ -241,7 +241,7 @@ def choose_umis(umis_fwd, umis_rev, n_umis, umi_blacklist):
             pool = unique_umis(possible_fwd + possible_rev)
             if not pool:
                 break
-            umi = np.random.choice(pool)
+            umi = pool[int(np.random.randint(len(pool)))]
             umi_combination.append(umi)
             if umi in fwd_set:
                 possible_fwd.remove(umi)
@@ -378,8 +378,11 @@ def add_variants(bam_file, variants, var_file, stats, umi_groups=None, umi_tag=N
     for variant in variants:
         processed_vars += 1
         try:  # Failsafe in case the variant cannot be introduced
-            # Get all the reads covering the variant
-            covering_reads = [read for read in bam_file.fetch(variant.chr, variant.pos0, variant.pos0 + 1)]
+            # Get primary, QC-passing mapped reads covering the variant
+            covering_reads = [
+                read for read in bam_file.fetch(variant.chr, variant.pos0, variant.pos0 + 1)
+                if not (read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_qcfail)
+            ]
             if not covering_reads:
                 print(f"{YELLOW}WARNING: Variant {variant} could not be introduced [no coverture]{END}")
                 continue

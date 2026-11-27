@@ -160,3 +160,53 @@ def test_cli_missing_umi_tag_exits_with_error(tmp_path):
 
     assert proc.returncode == 1
     assert "UMI tag 'ZZ' was not found" in proc.stdout
+
+
+def test_cli_symlink_entrypoint_imports_src(tmp_path):
+    symlink = tmp_path / "umivar"
+    symlink.symlink_to(UMIVAR_CLI)
+
+    proc = subprocess.run(
+        [sys.executable, str(symlink), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode == 0, f"Symlink invocation failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "--umi-tag" in proc.stdout
+
+
+def test_cli_ontarget_fastq_preserves_boundary_mate_pairs(tmp_path, make_read, make_bam):
+    # R1 overlaps BED [100, 130); R2 lies outside BED at [250, 270).
+    # Both mates must survive -b + -t FASTQ so spiked boundary UMIs are not dropped.
+    r1 = make_read("pair1_AAAA", "A" * 20, "20M", pos0=100, is_reverse=False)
+    r1.flag = 0x1 | 0x2 | 0x40
+    r1.next_reference_id = r1.reference_id
+    r1.next_reference_start = 250
+    r1.template_length = 170
+
+    r2 = make_read("pair1_AAAA", "C" * 20, "20M", pos0=250, is_reverse=True)
+    r2.flag = 0x1 | 0x2 | 0x80 | 0x10
+    r2.next_reference_id = r2.reference_id
+    r2.next_reference_start = 100
+    r2.template_length = -170
+
+    in_bam = make_bam([r1, r2], "boundary_pair.bam")
+    bed_path = tmp_path / "target.bed"
+    bed_path.write_text("chr1\t100\t130\n")
+    csv_path = tmp_path / "vars.csv"
+    csv_path.write_text("chr,pos,ref,alt,af\nchr1,110,A,G,1.0\n")
+    out_bam = tmp_path / "boundary_out.bam"
+
+    proc = _run_umivar(
+        ["-i", str(in_bam), "-v", str(csv_path), "-b", str(bed_path), "-t", "FASTQ", "-o", str(out_bam)],
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 0, f"CLI failed:\n{proc.stdout}\n{proc.stderr}"
+    r1_lines = (tmp_path / "boundary_out_R1.fastq").read_text().splitlines()
+    r2_lines = (tmp_path / "boundary_out_R2.fastq").read_text().splitlines()
+    assert len(r1_lines) == 4
+    assert len(r2_lines) == 4
+    assert r1_lines[1][9] == "G"  # pos1=110 -> pos0=109 -> offset 9 in R1

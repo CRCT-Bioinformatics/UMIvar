@@ -16,6 +16,7 @@ COPY . ./
 RUN chmod +x /umivar/bin/umivar.py /umivar/src/to_fastq.sh && \
     ln -s /umivar/bin/umivar.py /usr/local/bin/umivar
 
-ENV PATH="/umivar/bin:${PATH}"
+ENV PATH="/umivar/bin:${PATH}" \
+    PYTHONPATH="/umivar"
 
 ENTRYPOINT ["python3", "/umivar/bin/umivar.py"]
